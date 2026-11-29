@@ -52,6 +52,7 @@
   .receive-wave strong { position: relative; z-index: 2; font-size: 28px; color: #fff; font-weight: 800; }
   .sup-btn { display: block; text-align: center; background: rgba(37,99,235,0.16); border: 1px solid #3b82f6; color: #93c5fd; text-decoration: none; padding: 12px; border-radius: 12px; font-weight: 700; font-size: 13px; margin-bottom: 12px; }
   .next-btn { width: 100%; padding: 15px; border: none; border-radius: 14px; background: linear-gradient(135deg, #10b981, #059669); color: #02140d; font-size: 16px; font-weight: 800; cursor: pointer; }
+  .err-banner { display: none; background: rgba(239,68,68,0.15); border: 1px solid #ef4444; color: #fca5a5; padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 700; margin-bottom: 12px; text-align: center; }
   .summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; background: #090d16; border: 1px solid #1e293b; border-radius: 12px; padding: 12px; margin-bottom: 14px; font-size: 12px; }
   .sum-item span { display: block; color: #64748b; font-size: 11px; }
   .sum-item strong { font-size: 14px; }
@@ -154,10 +155,11 @@ function buildUI() {
   const aIn = el('input'); aIn.type = 'number'; aIn.id = 'accNum'; aIn.placeholder = 'Bank Account Number (Numbers Only)';
   const iIn = el('input'); iIn.type = 'text'; iIn.id = 'ifsc'; iIn.placeholder = 'IFSC CODE (E.G. SBIN0001234)'; iIn.style.textTransform = 'uppercase';
 
-  const sup = el('a', 'sup-btn', '💬 24/7 Live Support Desk'); sup.id = 'supLink'; sup.href = 'https://t.me'; sup.target = '_blank';
+  const errB = el('div', 'err-banner'); errB.id = 'p1Err';
+  const sup = el('a', 'sup-btn', '💬 24/7 Live Support Desk'); sup.id = 'supLink'; sup.href = 'tg://resolve?domain=jpaygamefund'; sup.target = '_blank';
   const nb = el('button', 'next-btn', 'Proceed to Deposit & QR ➔'); nb.type = 'button'; nb.onclick = tryProceed;
 
-  b1.append(ml, uIn, rw, el('div', 'sec-lbl', 'BANK ACCOUNT DETAILS FOR INR PAYOUT'), nIn, aIn, iIn, sup, nb);
+  b1.append(ml, uIn, rw, el('div', 'sec-lbl', 'BANK ACCOUNT DETAILS FOR INR PAYOUT'), nIn, aIn, iIn, errB, sup, nb);
   p1.appendChild(b1);
 
   const tbCard = el('div', 'box');
@@ -244,7 +246,7 @@ function startFinalCountdown() {
 async function checkTokenStatus() {
   const tok = document.getElementById('trackInput').value.trim().toUpperCase();
   const box = document.getElementById('trackResult');
-  if (!tok) return alert('⚠️ Enter your Token Number first!');
+  if (!tok) return;
   if (trackTimerInt) clearInterval(trackTimerInt);
   box.style.display = 'block';
   box.innerText = '⏳ Checking token status...';
@@ -289,17 +291,22 @@ function renderQrBox(addr) {
   const box = document.getElementById('qrContainer');
   if (!box) return;
   box.innerHTML = '';
-  if (customQrUrl) {
-    const im = document.createElement('img');
-    im.src = customQrUrl + '?t=' + Date.now();
-    im.onerror = function() { box.innerHTML = ''; new QRCode(box, { text: addr, width: 180, height: 180 }); };
-    box.appendChild(im);
-  } else { new QRCode(box, { text: addr, width: 180, height: 180 }); }
+  try {
+    if (customQrUrl) {
+      const im = document.createElement('img');
+      im.src = customQrUrl + '?t=' + Date.now();
+      im.onerror = function() { box.innerHTML = ''; if (typeof QRCode !== 'undefined') new QRCode(box, { text: addr, width: 180, height: 180 }); };
+      box.appendChild(im);
+    } else if (typeof QRCode !== 'undefined') {
+      new QRCode(box, { text: addr, width: 180, height: 180 });
+    }
+  } catch (e) {}
 }
 
 async function loadState() {
   buildUI();
   renderCards();
+  document.getElementById('walletBox').innerText = walletAddr;
   try {
     const r = await fetch('/api/state');
     const d = await r.json();
@@ -310,7 +317,7 @@ async function loadState() {
     }
     rates = d.rates; mins = d.minLimits; walletAddr = d.settings.wallet; customQrUrl = d.qrUrl || '';
     document.getElementById('walletBox').innerText = walletAddr;
-    document.getElementById('supLink').href = d.settings.enquiryLink;
+    if (d.settings.enquiryLink) document.getElementById('supLink').href = d.settings.enquiryLink;
   } catch (e) {}
   renderQrBox(walletAddr); renderCards(); calcOnly();
 }
@@ -336,20 +343,30 @@ function calcOnly() {
 }
 
 function tryProceed() {
+  const errBox = document.getElementById('p1Err');
+  errBox.style.display = 'none';
   const u = parseFloat(document.getElementById('usdtAmt').value) || 0;
   const minReq = Number(mins[curFund]) || 1000;
   const name = document.getElementById('accName').value.trim();
   const num  = document.getElementById('accNum').value.trim();
   const ifsc = document.getElementById('ifsc').value.trim();
-  if (u < minReq) return alert('⚠️ Minimum ' + minReq + ' USDT required for ' + labels[curFund] + '!');
-  if (!name || !num || !ifsc) return alert('⚠️ Please fill Account Holder Name, Account Number, and IFSC Code!');
+  if (u < minReq) {
+    errBox.innerText = '⚠️ Minimum ' + minReq + ' USDT required for ' + labels[curFund] + '!';
+    errBox.style.display = 'block';
+    return;
+  }
+  if (!name || !num || !ifsc) {
+    errBox.innerText = '⚠️ Please fill Account Holder Name, Account Number, and IFSC Code!';
+    errBox.style.display = 'block';
+    return;
+  }
   document.getElementById('p2Fund').innerText = labels[curFund];
   document.getElementById('p2Rate').innerText = '₹' + rates[curFund] + ' / USDT';
   document.getElementById('p2Usdt').innerText = u + ' USDT';
   document.getElementById('p2Inr').innerText = document.getElementById('inrVal').innerText;
-  renderQrBox(walletAddr);
   document.getElementById('page1').style.display = 'none';
   document.getElementById('page2').style.display = 'block';
+  renderQrBox(walletAddr);
   window.scrollTo(0, 0);
 }
 
