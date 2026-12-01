@@ -2,8 +2,9 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddSingleton<DeskStore>();
-builder.Services.AddHostedService<AutoPromoService>();
+builder.Services.AddSingleton<AutoPromoService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<AutoPromoService>());
+
 
 var app = builder.Build();
 app.UseDefaultFiles();
