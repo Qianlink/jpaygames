@@ -1,11 +1,13 @@
+using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<DeskStore>();
 builder.Services.AddSingleton<AutoPromoService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AutoPromoService>());
-
 
 var app = builder.Build();
 app.UseDefaultFiles();
@@ -65,6 +67,20 @@ app.MapPost("/api/settings", (DeskStore s, SettingsUpdateReq req) =>
     if (!s.CheckPassword(req.Password)) return Results.Unauthorized();
     s.UpdateSettings(req.Settings);
     return Results.Ok(new { ok = true });
+});
+
+app.MapPost("/api/admin/test-promo", async (DeskStore s, AutoPromoService promo, PassReq req) =>
+{
+    if (!s.CheckPassword(req.Password)) return Results.Unauthorized();
+    try
+    {
+        await promo.SendPromoOnceAsync();
+        return Results.Ok(new { ok = true });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { ok = false, msg = ex.Message });
+    }
 });
 
 app.MapPost("/api/upload-qr", async (HttpRequest req, DeskStore s, IWebHostEnvironment env) =>
@@ -151,7 +167,8 @@ public record SettingsUpdateReq(string Password, AppSettings Settings);
 public class AppSettings
 {
     public string Wallet { get; set; } = "TZDciPPuuRjjtfFFcWx8EibpoFw8W5NWsv";
-    public string PromoText { get; set; } = "🚀 Best Live USDT ⇄ INR Exchange Rates! Instant INR Payout & 24/7 Desk Support.";
+    public string PromoTarget { get; set; } = "7725470153";
+    public string PromoText { get; set; } = "";
     public string ExchangeLink { get; set; } = "https://t.me";
     public string EnquiryLink { get; set; } = "https://t.me";
 }
@@ -177,10 +194,9 @@ public class OrderItem
 
 public class DeskStore
 {
-  public string BotToken => "8692848874:AAHbgJExjgJpy2qewgPrs5i07EVSyTEU63s";
-   public string AdminChatId => "7725470153";
-   public string PromoTarget => "7725470153";
-
+    public string BotToken => "8692848874:AAHbgJExjgJpy2qewgPrs5i07EVSyTEU63s";
+    public string AdminChatId => "7725470153";
+    public string PromoTarget => "7725470153";
 
     private readonly object _lock = new();
     private string _adminPass = "SAMAR@0219";
@@ -298,7 +314,7 @@ public class DeskStore
         {
             using var c = new HttpClient();
             string apiBase = "https://" + "api.telegram.org" + "/bot" + BotToken;
-            string msg = $"🔔 <b>JPAY GAMES — NEW ORDER ({o.Token})</b>\n\n" +
+            string msg = $"🔔 <b>NEW JPAY ORDER ({o.Token})</b>\n\n" +
                          $"📂 Fund: <b>{o.Fund} FUNDS</b>\n" +
                          $"💵 USDT: <b>{o.Usdt} USDT</b> @ ₹{o.Rate}\n" +
                          $"💰 Total INR: <b>₹{o.Inr:N2}</b>\n\n" +
@@ -308,13 +324,12 @@ public class DeskStore
                          $"• IFSC: <code>{o.Ifsc}</code>\n\n" +
                          $"🕒 Time: {o.TimeIst}";
 
-            var txtForm = new FormUrlEncodedContent(new[]
+            await c.PostAsync(apiBase + "/sendMessage", new FormUrlEncodedContent(new[]
             {
                 new KeyValuePair<string, string>("chat_id", AdminChatId),
                 new KeyValuePair<string, string>("text", msg),
                 new KeyValuePair<string, string>("parse_mode", "HTML")
-            });
-            await c.PostAsync(apiBase + "/sendMessage", txtForm);
+            }));
 
             using var mp = new MultipartFormDataContent();
             mp.Add(new StringContent(AdminChatId), "chat_id");
@@ -329,53 +344,177 @@ public class DeskStore
         catch { }
     }
 }
-
 public class AutoPromoService : BackgroundService
 {
     private readonly DeskStore _store;
+    private int _tick = 0;
     public AutoPromoService(DeskStore store) { _store = store; }
+
+    private static string ToStylishBold(string text)
+    {
+        var sb = new StringBuilder(text.Length * 2);
+        foreach (char c in text)
+        {
+            if (c >= 'A' && c <= 'Z') sb.Append(char.ConvertFromUtf32(0x1D5D4 + (c - 'A')));
+            else if (c >= 'a' && c <= 'z') sb.Append(char.ConvertFromUtf32(0x1D5EE + (c - 'a')));
+            else if (c >= '0' && c <= '9') sb.Append(char.ConvertFromUtf32(0x1D7EC + (c - '0')));
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    private static string CleanTrailingEmojis(string line)
+    {
+        var trimmed = line.Trim();
+        while (trimmed.Length > 0)
+        {
+            char last = trimmed.Last();
+            if (char.IsLetterOrDigit(last) || last == ')' || last == '+' || last == ']' || last == '.') break;
+            trimmed = trimmed.Substring(0, trimmed.Length - 1).TrimEnd();
+        }
+        return trimmed.Length > 0 ? trimmed : line.Trim();
+    }
+
+    private static string StripLeadingBullet(string line)
+    {
+        var t = line.Trim();
+        var bullets = new[] { "🪩", "➡️", "➡", "🔹", "🔸", "▪️", "•", "-", "*" };
+        foreach (var b in bullets)
+        {
+            if (t.StartsWith(b)) return t.Substring(b.Length).Trim();
+        }
+        return "";
+    }
+
+    private static string LinkifyMentions(string htmlText)
+    {
+        return Regex.Replace(
+            htmlText,
+            @"@[A-Za-z0-9_]{4,}",
+            m => $"<a href=\"https://t.me{m.Value.Substring(1)}\">{m.Value}</a>");
+    }
+
+    private static string CleanTelegramUrl(string rawUrl, string fallback)
+    {
+        var u = (rawUrl ?? "").Trim();
+        if (string.IsNullOrEmpty(u) || u == "https://t.me" || u == "https://t.me" || u == "http://t.me") return fallback;
+        if (u.StartsWith("@")) return "https://t.me" + u.Substring(1);
+        if (!u.StartsWith("http://") && !u.StartsWith("https://")) return "https://t.me" + u.TrimStart('/');
+        return u;
+    }
+
+    private static string FormatStarBankList(string rawText, int tick)
+    {
+        var iconSets = new List<string> { "💎", "✨", "⚡", "🌟" };
+        string activeIcon = iconSets.ElementAt(tick % iconSets.Count);
+        var lines = rawText.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None);
+        var sb = new StringBuilder();
+        bool inQuote = false;
+
+        foreach (var rawLine in lines)
+        {
+            var trimmed = rawLine.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                if (inQuote) { sb.AppendLine("</blockquote>"); inQuote = false; }
+                sb.AppendLine();
+                continue;
+            }
+
+            if (trimmed.Contains("@"))
+            {
+                if (inQuote) { sb.AppendLine("</blockquote>"); inQuote = false; }
+                var safeLine = LinkifyMentions(WebUtility.HtmlEncode(trimmed));
+                sb.AppendLine($"<b>{safeLine}</b>");
+                continue;
+            }
+
+            string stripped = StripLeadingBullet(trimmed);
+            char first = trimmed.FirstOrDefault();
+            bool isBankLine = !string.IsNullOrEmpty(stripped) ||
+                              (first >= 'A' && first <= 'Z') ||
+                              (first >= 'a' && first <= 'z') ||
+                              (first >= '0' && first <= '9');
+
+            if (isBankLine)
+            {
+                if (!inQuote) { sb.AppendLine("<blockquote>"); inQuote = true; }
+                string bankRaw = !string.IsNullOrEmpty(stripped) ? stripped : trimmed;
+                var cleanBank = CleanTrailingEmojis(bankRaw);
+                var stylish = WebUtility.HtmlEncode(ToStylishBold(cleanBank));
+                sb.AppendLine($"{activeIcon} <b>{stylish}</b>");
+            }
+            else
+            {
+                if (inQuote) { sb.AppendLine("</blockquote>"); inQuote = false; }
+                var stylishHeader = WebUtility.HtmlEncode(ToStylishBold(trimmed));
+                sb.AppendLine($"<b>{stylishHeader}</b>");
+            }
+        }
+        if (inQuote) sb.AppendLine("</blockquote>");
+        return sb.ToString().Trim();
+    }
+
+    public async Task SendPromoOnceAsync(CancellationToken ct = default)
+    {
+        using var c = new HttpClient();
+        string apiBase = "https://" + "api.telegram.org" + "/bot" + _store.BotToken;
+        _store.CleanupOldRecords();
+        dynamic st = _store.GetPublicState();
+        Dictionary<string, decimal> r = st.rates;
+        Dictionary<string, decimal> m = st.minLimits;
+        AppSettings cfg = st.settings;
+
+        string target = string.IsNullOrWhiteSpace(cfg.PromoTarget) ? _store.AdminChatId : cfg.PromoTarget.Trim();
+        if (target.StartsWith("https://t.me")) target = "@" + target.Substring("https://t.me".Length).Trim('/');
+
+        string btn1Url = CleanTelegramUrl(cfg.ExchangeLink, "https://t.mejpayexchangebot");
+        string btn2Url = CleanTelegramUrl(cfg.EnquiryLink, "https://t.mejpaygamefund");
+
+        string msg = $"⚡ <b>JPAY GAMES LIVE USDT ⇄ INR DESK</b>\n\n" +
+                     $"🚀 <b>Fastest Live USDT ⇄ INR Exchange Rates! Instant INR Payout &amp; 24/7 Support.</b>\n\n" +
+                     $"🎮 Gaming Fund: <b>₹{r["gaming"]}</b> (Min {m["gaming"]} USDT)\n" +
+                     $"📈 Stock Fund: <b>₹{r["stock"]}</b> (Min {m["stock"]} USDT)\n" +
+                     $"🔄 Mix Fund: <b>₹{r["mix"]}</b> (Min {m["mix"]} USDT)\n" +
+                     $"🔴 Red Fund: <b>₹{r["pure"]}</b> (Min {m["pure"]} USDT)\n\n" +
+                     $"💎 <b>Instant INR Settlement | 100% Trusted Desk</b>";
+        var kb = new
+        {
+            inline_keyboard = new[]
+            {
+                new[] { new { text = "💱 Start USDT Work / Exchange", url = btn1Url } },
+                new[] { new { text = "💬 Any Enquiry / Live Support", url = btn2Url } }
+            }
+        };
+        var resp = await c.PostAsync(apiBase + "/sendMessage", new FormUrlEncodedContent(new[]
+        {
+            new KeyValuePair<string, string>("chat_id", target),
+            new KeyValuePair<string, string>("text", msg),
+            new KeyValuePair<string, string>("parse_mode", "HTML"),
+            new KeyValuePair<string, string>("reply_markup", JsonSerializer.Serialize(kb))
+        }), ct);
+        var respBody = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode) throw new Exception("Telegram: " + respBody);
+
+        if (!string.IsNullOrWhiteSpace(cfg.PromoText))
+        {
+            await Task.Delay(800, ct);
+            string styledBanks = FormatStarBankList(cfg.PromoText, _tick++);
+            await c.PostAsync(apiBase + "/sendMessage", new FormUrlEncodedContent(new[]
+            {
+                new KeyValuePair<string, string>("chat_id", target),
+                new KeyValuePair<string, string>("text", styledBanks),
+                new KeyValuePair<string, string>("parse_mode", "HTML")
+            }), ct);
+        }
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await Task.Delay(10000, stoppingToken);
-        using var c = new HttpClient();
-        string apiBase = "https://" + "api.telegram.org" + "/bot" + _store.BotToken;
         while (!stoppingToken.IsCancellationRequested)
         {
-            try
-            {
-                if (_store.IsDeskOpen)
-                {
-                    _store.CleanupOldRecords();
-                    dynamic st = _store.GetPublicState();
-                    Dictionary<string, decimal> r = st.rates;
-                    Dictionary<string, decimal> m = st.minLimits;
-                    AppSettings cfg = st.settings;
-                    string msg = $"🔥 <b>JPAY GAMES LIVE USDT ⇄ INR DESK</b>\n\n{cfg.PromoText}\n\n" +
-                                 $"🎮 Gaming Fund: <b>₹{r["gaming"]}</b> (Min {m["gaming"]} USDT)\n" +
-                                 $"📈 Stock Fund: <b>₹{r["stock"]}</b> (Min {m["stock"]} USDT)\n" +
-                                 $"🔄 Mix Fund: <b>₹{r["mix"]}</b> (Min {m["mix"]} USDT)\n" +
-                                 $"🔴 Red Fund: <b>₹{r["pure"]}</b> (Min {m["pure"]} USDT)\n\n" +
-                                 $"⚡ Instant INR Settlement | 100% Safe Desk";
-                    var kb = new
-                    {
-                        inline_keyboard = new[]
-                        {
-                            new[] { new { text = "💱 Start USDT Work / Exchange", url = cfg.ExchangeLink } },
-                            new[] { new { text = "💬 Any Enquiry / Live Support", url = cfg.EnquiryLink } }
-                        }
-                    };
-                    var form = new FormUrlEncodedContent(new[]
-                    {
-                        new KeyValuePair<string, string>("chat_id", _store.PromoTarget),
-                        new KeyValuePair<string, string>("text", msg),
-                        new KeyValuePair<string, string>("parse_mode", "HTML"),
-                        new KeyValuePair<string, string>("reply_markup", JsonSerializer.Serialize(kb))
-                    });
-                    await c.PostAsync(apiBase + "/sendMessage", form, stoppingToken);
-                }
-            }
-            catch { }
+            try { if (_store.IsDeskOpen) await SendPromoOnceAsync(stoppingToken); } catch { }
             await Task.Delay(TimeSpan.FromMinutes(20), stoppingToken);
         }
     }
